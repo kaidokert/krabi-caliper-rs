@@ -68,12 +68,27 @@ pub fn split_blocks(text: &str) -> Vec<FunctionBlock> {
     split_blocks_by_object(text).0
 }
 
-/// [`split_blocks`], plus the index of the object file each block came from
-/// in a multi-object listing such as an archive.
-pub(crate) fn split_blocks_by_object(text: &str) -> (Vec<FunctionBlock>, Vec<usize>) {
+/// Where a [`FunctionBlock`] came from in a multi-object listing such as an
+/// archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockOrigin {
+    /// Index of the object file, counted from 1 by `file format` headers; 0
+    /// for blocks before any header.
+    pub object: usize,
+    /// The object's symbol table marks the symbol local. False when the
+    /// listing has no symbol table.
+    pub local: bool,
+}
+
+/// [`split_blocks`], plus each block's [`BlockOrigin`]. Bindings come from
+/// the `SYMBOL TABLE:` section `llvm-objdump --syms` prints ahead of each
+/// object's disassembly.
+pub(crate) fn split_blocks_by_object(text: &str) -> (Vec<FunctionBlock>, Vec<BlockOrigin>) {
     let mut blocks = Vec::new();
     let mut objects = Vec::new();
     let mut object = 0;
+    let mut locals: HashMap<usize, HashSet<String>> = HashMap::new();
+    let mut in_symbol_table = false;
     let mut current: Option<FunctionBlock> = None;
     let mut implicit_index = 0;
     for line in text.lines() {
@@ -83,7 +98,21 @@ pub(crate) fn split_blocks_by_object(text: &str) -> (Vec<FunctionBlock>, Vec<usi
                 objects.push(object);
             }
             object += 1;
+            in_symbol_table = false;
             continue;
+        }
+        if line == "SYMBOL TABLE:" {
+            in_symbol_table = true;
+            continue;
+        }
+        if in_symbol_table {
+            if let Some(c) = SYMBOL_RE.captures(line) {
+                if c[1].starts_with('l') {
+                    locals.entry(object).or_default().insert(c[2].to_string());
+                }
+                continue;
+            }
+            in_symbol_table = false;
         }
         if line.is_empty() || line.starts_with("Disassembly") || line.starts_with(';') {
             continue;
@@ -135,7 +164,17 @@ pub(crate) fn split_blocks_by_object(text: &str) -> (Vec<FunctionBlock>, Vec<usi
         blocks.push(b);
         objects.push(object);
     }
-    (blocks, objects)
+    let origins = blocks
+        .iter()
+        .zip(objects)
+        .map(|(block, object)| BlockOrigin {
+            object,
+            local: locals
+                .get(&object)
+                .is_some_and(|symbols| symbols.contains(&block.symbol)),
+        })
+        .collect();
+    (blocks, origins)
 }
 
 /// Scan a function for forbidden mnemonics. Thumb IT is an allowed
@@ -212,8 +251,8 @@ pub fn compute_reachable_from(
     calls: &[Regex],
     is_root: impl Fn(&str) -> bool,
 ) -> HashSet<String> {
-    let objects = std::vec![0; blocks.len()];
-    reachable_blocks(blocks, &objects, calls, is_root)
+    let origins = std::vec![BlockOrigin { object: 0, local: false }; blocks.len()];
+    reachable_blocks(blocks, &origins, calls, is_root)
         .into_iter()
         .zip(blocks)
         .filter(|(reached, _)| *reached)
@@ -223,13 +262,16 @@ pub fn compute_reachable_from(
 
 /// Per-block flags: reachable through calls from the blocks `is_root` selects.
 ///
-/// `objects[i]` is block `i`'s object file. A call resolves to a block of
-/// that name in the caller's own object first: compiler-generated local
-/// symbols (`OUTLINED_FUNCTION_N` from the machine outliner, for one) repeat
-/// across objects, and only the caller's own copy is the one it calls.
+/// Compiler-local symbols repeat across objects (`OUTLINED_FUNCTION_N` from
+/// the machine outliner, inlined copies in each codegen unit), and a call can
+/// only bind to its own object's local copy. A call to a name the caller's
+/// object defines locally follows that block alone. Any other call follows
+/// every copy another object could have supplied: which of several global or
+/// weak definitions the linker keeps is not visible in an archive, so all of
+/// them are scanned.
 pub(crate) fn reachable_blocks(
     blocks: &[FunctionBlock],
-    objects: &[usize],
+    origins: &[BlockOrigin],
     calls: &[Regex],
     is_root: impl Fn(&str) -> bool,
 ) -> Vec<bool> {
@@ -246,6 +288,7 @@ pub(crate) fn reachable_blocks(
             continue;
         }
         reached[i] = true;
+        let caller = origins[i].object;
         for insn in &blocks[i].insns {
             if !calls.iter().any(|p| p.is_match(&insn.mnemonic)) {
                 continue;
@@ -257,13 +300,18 @@ pub(crate) fn reachable_blocks(
             let Some(candidates) = target.as_deref().and_then(|t| by_symbol.get(t)) else {
                 continue;
             };
-            let callee = candidates
+            let own_local = candidates
                 .iter()
                 .copied()
-                .find(|&j| objects[j] == objects[i])
-                .unwrap_or(candidates[0]);
-            if !reached[callee] {
-                queue.push_back(callee);
+                .find(|&j| origins[j].local && origins[j].object == caller);
+            match own_local {
+                Some(j) => queue.push_back(j),
+                None => queue.extend(
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|&j| !origins[j].local),
+                ),
             }
         }
     }

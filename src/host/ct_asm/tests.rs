@@ -157,20 +157,91 @@ mod tests {
         assert!(reached.contains("helper"));
     }
 
-    #[test]
-    fn local_symbol_resolves_in_callers_object() {
-        let (blocks, objects) = split_blocks_by_object(concat!(
-            "lib.a(a.o):\tfile format elf32-littleriscv\n",
-            "<ct_fix__x>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT OUTLINED_FUNCTION_2\n",
-            "<OUTLINED_FUNCTION_2>:\n  0: ret\n",
-            "lib.a(b.o):\tfile format elf32-littleriscv\n",
-            "<OUTLINED_FUNCTION_2>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT branchy\n",
-            "<branchy>:\n  0: beqz a0, 0x8\n",
-        ));
-        assert_eq!(objects, [1, 1, 2, 2]);
+    fn object(name: &str, locals: &[&str], body: &str) -> String {
+        let mut text = format!("lib.a({name}):\tfile format elf32-littleriscv\n\nSYMBOL TABLE:\n");
+        for local in locals {
+            text += &format!("00000000 l     F .text.{local}\t00000002 {local}\n");
+        }
+        text + "\n" + body
+    }
+
+    fn reached_from(listing: &str) -> Vec<bool> {
+        let (blocks, origins) = split_blocks_by_object(listing);
         let calls = [Regex::new(r"^jal$").unwrap()];
-        let reached = reachable_blocks(&blocks, &objects, &calls, is_positive_fixture);
-        assert_eq!(reached, [true, true, false, false]);
+        reachable_blocks(&blocks, &origins, &calls, is_positive_fixture)
+    }
+
+    const CALL_OUTLINED: &str = "<ct_fix__x>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT OUTLINED_FUNCTION_2\n";
+
+    #[test]
+    fn symbol_table_marks_local_blocks_per_object() {
+        let listing = concat!(
+            "lib.a(a.o):\tfile format elf32-littleriscv\n\n",
+            "SYMBOL TABLE:\n",
+            "00000000 l    df *ABS*\t00000000 a.0\n",
+            "00000000 l       .text.f\t00000000 $x\n",
+            "00000000 l     F .text.OUTLINED_FUNCTION_2\t00000002 OUTLINED_FUNCTION_2\n",
+            "00000000 g     F .text.f\t00000004 .hidden f\n",
+            "00000000         *UND*\t00000000 g\n\n",
+            "Disassembly of section .text.f:\n\n",
+            "00000000 <f>:\n       0:      \tret\n\n",
+            "Disassembly of section .text.OUTLINED_FUNCTION_2:\n\n",
+            "00000000 <OUTLINED_FUNCTION_2>:\n       0:      \tret\n",
+        );
+        let (blocks, origins) = split_blocks_by_object(listing);
+        let symbols: Vec<_> = blocks.iter().map(|b| b.symbol.as_str()).collect();
+        assert_eq!(symbols, ["f", "OUTLINED_FUNCTION_2"]);
+        assert_eq!(
+            origins,
+            [
+                BlockOrigin { object: 1, local: false },
+                BlockOrigin { object: 1, local: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_local_call_binds_to_the_callers_own_copy() {
+        let listing = object(
+            "a.o",
+            &["OUTLINED_FUNCTION_2"],
+            "<OUTLINED_FUNCTION_2>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT branchy\n<branchy>:\n  0: beqz a0, 0x8\n",
+        ) + &object(
+            "b.o",
+            &["OUTLINED_FUNCTION_2"],
+            &(CALL_OUTLINED.to_string() + "<OUTLINED_FUNCTION_2>:\n  0: ret\n"),
+        );
+        assert_eq!(reached_from(&listing), [false, false, true, true]);
+    }
+
+    #[test]
+    fn a_call_another_object_resolves_follows_every_global_copy() {
+        let listing = object("a.o", &[], CALL_OUTLINED)
+            + &object("b.o", &[], "<OUTLINED_FUNCTION_2>:\n  0: ret\n")
+            + &object("c.o", &[], "<OUTLINED_FUNCTION_2>:\n  0: ret\n");
+        assert_eq!(reached_from(&listing), [true, true, true]);
+    }
+
+    #[test]
+    fn another_objects_local_copy_is_not_a_call_target() {
+        let listing = object("a.o", &[], CALL_OUTLINED)
+            + &object("b.o", &["OUTLINED_FUNCTION_2"], "<OUTLINED_FUNCTION_2>:\n  0: ret\n")
+            + &object("c.o", &[], "<OUTLINED_FUNCTION_2>:\n  0: ret\n");
+        assert_eq!(reached_from(&listing), [true, false, true]);
+    }
+
+    #[test]
+    fn reachable_symbols_without_object_boundaries_follow_every_copy() {
+        let blocks = split_blocks(concat!(
+            "<ct_fix__x>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT dup\n",
+            "<dup>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT first\n",
+            "<dup>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT second\n",
+            "<first>:\n  0: ret\n",
+            "<second>:\n  0: ret\n",
+        ));
+        let calls = [Regex::new(r"^jal$").unwrap()];
+        let reached = compute_reachable_symbols(&blocks, &calls);
+        assert!(reached.contains("first") && reached.contains("second"));
     }
 
     #[test]

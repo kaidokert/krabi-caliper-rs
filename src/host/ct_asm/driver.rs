@@ -261,7 +261,7 @@ pub fn run_whole_surface<T: TargetPolicy>(
             return ExitCode::from(3);
         }
     };
-    let (blocks, objects) = split_blocks_by_object(&text);
+    let (blocks, origins) = split_blocks_by_object(&text);
     let patterns = match Patterns::new(
         spec.forbidden(),
         spec.allowed(),
@@ -301,7 +301,7 @@ pub fn run_whole_surface<T: TargetPolicy>(
     let scan = |block: &FunctionBlock| {
         scan_block_counted(block, &patterns, spec.thumb_it_blocks(), loops)
     };
-    let reachable = reachable_blocks(&blocks, &objects, &patterns.call, |symbol| {
+    let reachable = reachable_blocks(&blocks, &origins, &patterns.call, |symbol| {
         is_positive_fixture(symbol) && exclusions(symbol).is_empty()
     });
     let mut excluded_used = std::vec![false; excluded.len()];
@@ -820,7 +820,7 @@ fn llvm_objdump(toolchain: &str) -> PathBuf {
 }
 fn run_objdump<T: TargetPolicy>(spec: &T, archive: &Path) -> Result<String, String> {
     let mut command = Command::new(llvm_objdump(spec.toolchain()));
-    command.args(["--disassemble", "--no-show-raw-insn", "--reloc"]);
+    command.args(["--disassemble", "--no-show-raw-insn", "--reloc", "--syms"]);
     if spec.triple().starts_with("avr-") || spec.triple() == "avr-none" {
         // Without a CPU the disassembler only knows the base ISA, so `call`,
         // `push`, `lds`/`sts` decode as `<unknown>` and the call graph is

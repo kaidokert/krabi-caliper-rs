@@ -24,6 +24,12 @@ static RELOC_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static SYMBOL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^[0-9a-fA-F]+ (.{7}) \S+\t[0-9a-fA-F]+ (?:\.(?:hidden|protected|internal) )?(\S+)$",
+    )
+    .unwrap()
+});
 static TARGET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<(.+)>(?:\s+@\s+imm[^<]*)?\s*$").unwrap());
 
