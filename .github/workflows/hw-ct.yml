@@ -177,6 +177,7 @@ jobs:
         - /dev/bus/usb:/dev/bus/usb
         - /run/lock:/run/lock
         - /srv/krabi-caliper/rigs:/rigs:ro
+        - /var/log/krabi-rig:/var/log/krabi-rig
     steps:
       - name: Check opt-level applies
         if: inputs.opt-level != '' && !inputs.prepared

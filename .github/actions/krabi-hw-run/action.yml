@@ -83,8 +83,20 @@ runs:
         : "${KRABI_PROBE:?rig $KRABI_ACTION_RIG did not export KRABI_PROBE}"
         echo "bench=${KRABI_BENCH:-?} rig=${KRABI_RIG:-?} probe=$KRABI_PROBE"
 
-        exec 9>"/run/lock/krabi-rig-$KRABI_ACTION_RIG"
-        flock -w "$KRABI_ACTION_LOCK_TIMEOUT" 9
+        # The bench's rig-lock.sh records who holds the rig and why, so a wait
+        # that times out names the holder. Benches without it get the bare lock.
+        lock_helper="$KRABI_ACTION_RIG_DIRECTORY/rig-lock.sh"
+        if [ -r "$lock_helper" ]; then
+          source "$lock_helper"
+          rig_lock "$KRABI_ACTION_RIG" "$KRABI_ACTION_LOCK_TIMEOUT" "krabi-caliper: $KRABI_ACTION_CAMPAIGNS" || {
+            echo "::error::rig $KRABI_ACTION_RIG still held after ${KRABI_ACTION_LOCK_TIMEOUT}s by: $(rig_lock_holder "$KRABI_ACTION_RIG")"
+            exit 1
+          }
+        else
+          echo "::warning::$lock_helper not found; the rig lock is taken without recording its holder"
+          exec 9>"/run/lock/krabi-rig-$KRABI_ACTION_RIG"
+          flock -w "$KRABI_ACTION_LOCK_TIMEOUT" 9
+        fi
 
         probe-rs list | grep -qF "$KRABI_PROBE" || {
           echo "::error::probe $KRABI_PROBE not attached to ${KRABI_BENCH:-this bench}"
