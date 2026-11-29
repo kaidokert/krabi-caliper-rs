@@ -65,20 +65,33 @@ impl Patterns {
 }
 
 pub fn split_blocks(text: &str) -> Vec<FunctionBlock> {
+    split_blocks_by_object(text).0
+}
+
+/// [`split_blocks`], plus the index of the object file each block came from
+/// in a multi-object listing such as an archive.
+pub(crate) fn split_blocks_by_object(text: &str) -> (Vec<FunctionBlock>, Vec<usize>) {
     let mut blocks = Vec::new();
+    let mut objects = Vec::new();
+    let mut object = 0;
     let mut current: Option<FunctionBlock> = None;
     let mut implicit_index = 0;
     for line in text.lines() {
-        if line.is_empty()
-            || line.starts_with("Disassembly")
-            || line.starts_with(';')
-            || line.contains(":\tfile format ")
-        {
+        if line.contains(":\tfile format ") {
+            if let Some(b) = current.take() {
+                blocks.push(b);
+                objects.push(object);
+            }
+            object += 1;
+            continue;
+        }
+        if line.is_empty() || line.starts_with("Disassembly") || line.starts_with(';') {
             continue;
         }
         if let Some(c) = HEADER_RE.captures(line) {
             if let Some(b) = current.take() {
                 blocks.push(b);
+                objects.push(object);
             }
             current = Some(FunctionBlock {
                 symbol: c[1].to_string(),
@@ -120,8 +133,9 @@ pub fn split_blocks(text: &str) -> Vec<FunctionBlock> {
     }
     if let Some(b) = current {
         blocks.push(b);
+        objects.push(object);
     }
-    blocks
+    (blocks, objects)
 }
 
 /// Scan a function for forbidden mnemonics. Thumb IT is an allowed
@@ -198,37 +212,62 @@ pub fn compute_reachable_from(
     calls: &[Regex],
     is_root: impl Fn(&str) -> bool,
 ) -> HashSet<String> {
-    let by_symbol: HashMap<&str, &FunctionBlock> =
-        blocks.iter().map(|b| (b.symbol.as_str(), b)).collect();
-    let mut visited = HashSet::new();
-    let mut queue: VecDeque<String> = blocks
-        .iter()
-        .filter(|b| is_root(&b.symbol))
-        .map(|b| b.symbol.clone())
+    let objects = std::vec![0; blocks.len()];
+    reachable_blocks(blocks, &objects, calls, is_root)
+        .into_iter()
+        .zip(blocks)
+        .filter(|(reached, _)| *reached)
+        .map(|(_, b)| b.symbol.clone())
+        .collect()
+}
+
+/// Per-block flags: reachable through calls from the blocks `is_root` selects.
+///
+/// `objects[i]` is block `i`'s object file. A call resolves to a block of
+/// that name in the caller's own object first: compiler-generated local
+/// symbols (`OUTLINED_FUNCTION_N` from the machine outliner, for one) repeat
+/// across objects, and only the caller's own copy is the one it calls.
+pub(crate) fn reachable_blocks(
+    blocks: &[FunctionBlock],
+    objects: &[usize],
+    calls: &[Regex],
+    is_root: impl Fn(&str) -> bool,
+) -> Vec<bool> {
+    let mut by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, b) in blocks.iter().enumerate() {
+        by_symbol.entry(b.symbol.as_str()).or_default().push(i);
+    }
+    let mut reached = std::vec![false; blocks.len()];
+    let mut queue: VecDeque<usize> = (0..blocks.len())
+        .filter(|&i| is_root(&blocks[i].symbol))
         .collect();
-    while let Some(symbol) = queue.pop_front() {
-        if visited.contains(&symbol) {
+    while let Some(i) = queue.pop_front() {
+        if reached[i] {
             continue;
         }
-        if let Some(block) = by_symbol.get(symbol.as_str()) {
-            for insn in &block.insns {
-                if !calls.iter().any(|p| p.is_match(&insn.mnemonic)) {
-                    continue;
-                }
-                let target = insn
-                    .call_target
-                    .clone()
-                    .or_else(|| extract_target(&insn.full_line));
-                if let Some(target) = target
-                    && !visited.contains(&target)
-                {
-                    queue.push_back(target);
-                }
+        reached[i] = true;
+        for insn in &blocks[i].insns {
+            if !calls.iter().any(|p| p.is_match(&insn.mnemonic)) {
+                continue;
+            }
+            let target = insn
+                .call_target
+                .clone()
+                .or_else(|| extract_target(&insn.full_line));
+            let Some(candidates) = target.as_deref().and_then(|t| by_symbol.get(t)) else {
+                continue;
+            };
+            let callee = candidates
+                .iter()
+                .copied()
+                .find(|&j| objects[j] == objects[i])
+                .unwrap_or(candidates[0]);
+            if !reached[callee] {
+                queue.push_back(callee);
             }
         }
-        visited.insert(symbol);
     }
-    visited
+    reached
 }
 
 pub(crate) fn extract_target(line: &str) -> Option<String> {

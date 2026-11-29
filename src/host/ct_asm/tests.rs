@@ -158,6 +158,22 @@ mod tests {
     }
 
     #[test]
+    fn local_symbol_resolves_in_callers_object() {
+        let (blocks, objects) = split_blocks_by_object(concat!(
+            "lib.a(a.o):\tfile format elf32-littleriscv\n",
+            "<ct_fix__x>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT OUTLINED_FUNCTION_2\n",
+            "<OUTLINED_FUNCTION_2>:\n  0: ret\n",
+            "lib.a(b.o):\tfile format elf32-littleriscv\n",
+            "<OUTLINED_FUNCTION_2>:\n  0: jal 0x0\n  0: R_RISCV_CALL_PLT branchy\n",
+            "<branchy>:\n  0: beqz a0, 0x8\n",
+        ));
+        assert_eq!(objects, [1, 1, 2, 2]);
+        let calls = [Regex::new(r"^jal$").unwrap()];
+        let reached = reachable_blocks(&blocks, &objects, &calls, is_positive_fixture);
+        assert_eq!(reached, [true, true, false, false]);
+    }
+
+    #[test]
     fn avr_section_relocation_drives_reachability() {
         let blocks = split_blocks(
             "<ct_fix__x>:\n  0: call 0x0\n  0: R_AVR_CALL .text.helper\n<helper>:\n  0: ret\n",
