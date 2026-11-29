@@ -201,6 +201,20 @@ mod tests {
     }
 
     #[test]
+    fn a_label_with_a_trailing_space_does_not_end_the_symbol_table() {
+        let listing = concat!(
+            "lib.a(a.o):\tfile format elf32-littleriscv\n\n",
+            "SYMBOL TABLE:\n",
+            "00000000 l       .text.f\t00000000 .L0 \n",
+            "00000000 l     F .text.OUTLINED_FUNCTION_2\t00000002 OUTLINED_FUNCTION_2\n\n",
+            "Disassembly of section .text.OUTLINED_FUNCTION_2:\n\n",
+            "00000000 <OUTLINED_FUNCTION_2>:\n       0:      \tret\n",
+        );
+        let (_, origins) = split_blocks_by_object(listing);
+        assert_eq!(origins, [BlockOrigin { object: 1, local: true }]);
+    }
+
+    #[test]
     fn a_local_call_binds_to_the_callers_own_copy() {
         let listing = object(
             "a.o",

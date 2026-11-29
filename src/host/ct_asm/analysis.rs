@@ -106,7 +106,8 @@ pub(crate) fn split_blocks_by_object(text: &str) -> (Vec<FunctionBlock>, Vec<Blo
             continue;
         }
         if in_symbol_table {
-            if let Some(c) = SYMBOL_RE.captures(line) {
+            // RISC-V temporary labels print with a trailing space (`.L0 `).
+            if let Some(c) = SYMBOL_RE.captures(line.trim_end()) {
                 if c[1].starts_with('l') {
                     locals.entry(object).or_default().insert(c[2].to_string());
                 }
