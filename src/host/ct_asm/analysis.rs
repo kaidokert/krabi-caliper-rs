@@ -65,20 +65,62 @@ impl Patterns {
 }
 
 pub fn split_blocks(text: &str) -> Vec<FunctionBlock> {
+    split_blocks_by_object(text).0
+}
+
+/// Where a [`FunctionBlock`] came from in a multi-object listing such as an
+/// archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockOrigin {
+    /// Index of the object file, counted from 1 by `file format` headers; 0
+    /// for blocks before any header.
+    pub object: usize,
+    /// The object's symbol table marks the symbol local. False when the
+    /// listing has no symbol table.
+    pub local: bool,
+}
+
+/// [`split_blocks`], plus each block's [`BlockOrigin`]. Bindings come from
+/// the `SYMBOL TABLE:` section `llvm-objdump --syms` prints ahead of each
+/// object's disassembly.
+pub(crate) fn split_blocks_by_object(text: &str) -> (Vec<FunctionBlock>, Vec<BlockOrigin>) {
     let mut blocks = Vec::new();
+    let mut objects = Vec::new();
+    let mut object = 0;
+    let mut locals: HashMap<usize, HashSet<String>> = HashMap::new();
+    let mut in_symbol_table = false;
     let mut current: Option<FunctionBlock> = None;
     let mut implicit_index = 0;
     for line in text.lines() {
-        if line.is_empty()
-            || line.starts_with("Disassembly")
-            || line.starts_with(';')
-            || line.contains(":\tfile format ")
-        {
+        if line.contains(":\tfile format ") {
+            if let Some(b) = current.take() {
+                blocks.push(b);
+                objects.push(object);
+            }
+            object += 1;
+            in_symbol_table = false;
+            continue;
+        }
+        if line == "SYMBOL TABLE:" {
+            in_symbol_table = true;
+            continue;
+        }
+        if in_symbol_table {
+            if let Some(c) = SYMBOL_RE.captures(line) {
+                if c[1].starts_with('l') {
+                    locals.entry(object).or_default().insert(c[2].to_string());
+                }
+                continue;
+            }
+            in_symbol_table = false;
+        }
+        if line.is_empty() || line.starts_with("Disassembly") || line.starts_with(';') {
             continue;
         }
         if let Some(c) = HEADER_RE.captures(line) {
             if let Some(b) = current.take() {
                 blocks.push(b);
+                objects.push(object);
             }
             current = Some(FunctionBlock {
                 symbol: c[1].to_string(),
@@ -120,8 +162,19 @@ pub fn split_blocks(text: &str) -> Vec<FunctionBlock> {
     }
     if let Some(b) = current {
         blocks.push(b);
+        objects.push(object);
     }
-    blocks
+    let origins = blocks
+        .iter()
+        .zip(objects)
+        .map(|(block, object)| BlockOrigin {
+            object,
+            local: locals
+                .get(&object)
+                .is_some_and(|symbols| symbols.contains(&block.symbol)),
+        })
+        .collect();
+    (blocks, origins)
 }
 
 /// Scan a function for forbidden mnemonics. Thumb IT is an allowed
@@ -198,37 +251,71 @@ pub fn compute_reachable_from(
     calls: &[Regex],
     is_root: impl Fn(&str) -> bool,
 ) -> HashSet<String> {
-    let by_symbol: HashMap<&str, &FunctionBlock> =
-        blocks.iter().map(|b| (b.symbol.as_str(), b)).collect();
-    let mut visited = HashSet::new();
-    let mut queue: VecDeque<String> = blocks
-        .iter()
-        .filter(|b| is_root(&b.symbol))
-        .map(|b| b.symbol.clone())
+    let origins = std::vec![BlockOrigin { object: 0, local: false }; blocks.len()];
+    reachable_blocks(blocks, &origins, calls, is_root)
+        .into_iter()
+        .zip(blocks)
+        .filter(|(reached, _)| *reached)
+        .map(|(_, b)| b.symbol.clone())
+        .collect()
+}
+
+/// Per-block flags: reachable through calls from the blocks `is_root` selects.
+///
+/// Compiler-local symbols repeat across objects (`OUTLINED_FUNCTION_N` from
+/// the machine outliner, inlined copies in each codegen unit), and a call can
+/// only bind to its own object's local copy. A call to a name the caller's
+/// object defines locally follows that block alone. Any other call follows
+/// every copy another object could have supplied: which of several global or
+/// weak definitions the linker keeps is not visible in an archive, so all of
+/// them are scanned.
+pub(crate) fn reachable_blocks(
+    blocks: &[FunctionBlock],
+    origins: &[BlockOrigin],
+    calls: &[Regex],
+    is_root: impl Fn(&str) -> bool,
+) -> Vec<bool> {
+    let mut by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, b) in blocks.iter().enumerate() {
+        by_symbol.entry(b.symbol.as_str()).or_default().push(i);
+    }
+    let mut reached = std::vec![false; blocks.len()];
+    let mut queue: VecDeque<usize> = (0..blocks.len())
+        .filter(|&i| is_root(&blocks[i].symbol))
         .collect();
-    while let Some(symbol) = queue.pop_front() {
-        if visited.contains(&symbol) {
+    while let Some(i) = queue.pop_front() {
+        if reached[i] {
             continue;
         }
-        if let Some(block) = by_symbol.get(symbol.as_str()) {
-            for insn in &block.insns {
-                if !calls.iter().any(|p| p.is_match(&insn.mnemonic)) {
-                    continue;
-                }
-                let target = insn
-                    .call_target
-                    .clone()
-                    .or_else(|| extract_target(&insn.full_line));
-                if let Some(target) = target
-                    && !visited.contains(&target)
-                {
-                    queue.push_back(target);
-                }
+        reached[i] = true;
+        let caller = origins[i].object;
+        for insn in &blocks[i].insns {
+            if !calls.iter().any(|p| p.is_match(&insn.mnemonic)) {
+                continue;
+            }
+            let target = insn
+                .call_target
+                .clone()
+                .or_else(|| extract_target(&insn.full_line));
+            let Some(candidates) = target.as_deref().and_then(|t| by_symbol.get(t)) else {
+                continue;
+            };
+            let own_local = candidates
+                .iter()
+                .copied()
+                .find(|&j| origins[j].local && origins[j].object == caller);
+            match own_local {
+                Some(j) => queue.push_back(j),
+                None => queue.extend(
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|&j| !origins[j].local),
+                ),
             }
         }
-        visited.insert(symbol);
     }
-    visited
+    reached
 }
 
 pub(crate) fn extract_target(line: &str) -> Option<String> {

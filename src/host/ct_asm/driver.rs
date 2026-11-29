@@ -261,7 +261,7 @@ pub fn run_whole_surface<T: TargetPolicy>(
             return ExitCode::from(3);
         }
     };
-    let blocks = split_blocks(&text);
+    let (blocks, origins) = split_blocks_by_object(&text);
     let patterns = match Patterns::new(
         spec.forbidden(),
         spec.allowed(),
@@ -301,7 +301,7 @@ pub fn run_whole_surface<T: TargetPolicy>(
     let scan = |block: &FunctionBlock| {
         scan_block_counted(block, &patterns, spec.thumb_it_blocks(), loops)
     };
-    let reachable = compute_reachable_from(&blocks, &patterns.call, |symbol| {
+    let reachable = reachable_blocks(&blocks, &origins, &patterns.call, |symbol| {
         is_positive_fixture(symbol) && exclusions(symbol).is_empty()
     });
     let mut excluded_used = std::vec![false; excluded.len()];
@@ -314,7 +314,7 @@ pub fn run_whole_surface<T: TargetPolicy>(
     let mut helpers_scanned = 0;
     let mut helpers_allowlisted = 0;
     let mut counted_loop_branches = 0;
-    for block in &blocks {
+    for (index, block) in blocks.iter().enumerate() {
         if is_positive_fixture(&block.symbol) {
             let matched = exclusions(&block.symbol);
             if !matched.is_empty() {
@@ -346,7 +346,7 @@ pub fn run_whole_surface<T: TargetPolicy>(
             }
             continue;
         }
-        if !reachable.contains(&block.symbol) {
+        if !reachable[index] {
             continue;
         }
         if is_allowed_helper(&block.symbol, &patterns.allowed_helpers) {
@@ -820,7 +820,7 @@ fn llvm_objdump(toolchain: &str) -> PathBuf {
 }
 fn run_objdump<T: TargetPolicy>(spec: &T, archive: &Path) -> Result<String, String> {
     let mut command = Command::new(llvm_objdump(spec.toolchain()));
-    command.args(["--disassemble", "--no-show-raw-insn", "--reloc"]);
+    command.args(["--disassemble", "--no-show-raw-insn", "--reloc", "--syms"]);
     if spec.triple().starts_with("avr-") || spec.triple() == "avr-none" {
         // Without a CPU the disassembler only knows the base ISA, so `call`,
         // `push`, `lds`/`sts` decode as `<unknown>` and the call graph is
